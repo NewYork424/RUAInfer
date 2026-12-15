@@ -62,6 +62,54 @@ from ruainfer.plugins.base import RuntimeProbe
 logger = logging.getLogger("ruainfer.launcher")
 
 
+def _extract_request_hostname(request_host: str | None) -> str:
+    if not request_host:
+        return "127.0.0.1"
+    raw = request_host.strip()
+    if not raw:
+        return "127.0.0.1"
+    if raw.startswith("["):
+        end = raw.find("]")
+        host = raw[1:end] if end != -1 else raw.strip("[]")
+    else:
+        host = raw.split(":", 1)[0]
+    cleaned = host.strip()
+    if not cleaned or cleaned in ("0.0.0.0", "::"):
+        return "127.0.0.1"
+    return cleaned
+
+
+def resolve_manifest_for_host(
+    manifest: StackManifest,
+    request_host: str | None,
+) -> dict[str, Any]:
+    """Serialize ``manifest`` and rewrite wildcard role hosts to ``request_host``."""
+    payload = manifest.to_dict()
+    target_host = _extract_request_hostname(request_host)
+    formatted_host = f"[{target_host}]" if ":" in target_host else target_host
+    roles = payload.get("roles")
+    if not isinstance(roles, dict):
+        return payload
+    for entry in roles.values():
+        if not isinstance(entry, dict):
+            continue
+        raw_url = entry.get("url")
+        if not isinstance(raw_url, str) or not raw_url:
+            continue
+        parsed = urllib.parse.urlsplit(raw_url)
+        if parsed.scheme in {"http", "https"} and (parsed.hostname or "") in {
+            "0.0.0.0",
+            "::",
+        }:
+            netloc = (
+                f"{formatted_host}:{parsed.port}"
+                if parsed.port is not None
+                else formatted_host
+            )
+            entry["url"] = urllib.parse.urlunsplit(parsed._replace(netloc=netloc))
+    return payload
+
+
 class _ManifestRequestHandler(BaseHTTPRequestHandler):
     """HTTP handler for v3 manifest discovery, health, metrics, and admin shutdown."""
 
@@ -97,7 +145,10 @@ class _ManifestRequestHandler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         srv: ManifestHttpServer = self.server.owner  # type: ignore[attr-defined]
         if path == MANIFEST_PATH:
-            self._send_json(200, srv.manifest.to_dict())
+            self._send_json(
+                200,
+                resolve_manifest_for_host(srv.manifest, self.headers.get("Host")),
+            )
             return
         if path == "/health":
             self._send_json(
@@ -548,12 +599,12 @@ class StackLauncher:
                 )
             )
 
-        manifest_srv = self.start_manifest_only(
-            on_shutdown=self.on_shutdown,
-            auto_stop_on_shutdown=self.auto_stop_on_shutdown,
-        )
         try:
             self.supervisor.start_all(wait_ready=wait_ready, timeout_s=timeout_s)
+            manifest_srv = self.start_manifest_only(
+                on_shutdown=self.on_shutdown,
+                auto_stop_on_shutdown=self.auto_stop_on_shutdown,
+            )
             if self.persist_state:
                 self._state_path = write_stack_state(
                     self._build_runtime_state(plan),
