@@ -59,7 +59,7 @@ def is_same_host_url(url: str) -> bool:
     return hostname in _LOOPBACK_HOSTS
 
 
-def _split_unix_url(url: str) -> tuple[str, str]:
+def split_unix_url(url: str) -> tuple[str, str]:
     """Return ``(socket_path, base_path)`` for a ``unix://`` URL."""
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme == "unix":
@@ -68,6 +68,9 @@ def _split_unix_url(url: str) -> tuple[str, str]:
         sock_path = urllib.parse.unquote(parsed.netloc)
         return sock_path, parsed.path.rstrip("/")
     raise ValueError(f"not a unix URL: {url!r}")
+
+
+_split_unix_url = split_unix_url
 
 
 class _RpcHttpRequestHandler(BaseHTTPRequestHandler):
@@ -500,7 +503,7 @@ class RpcClient:
 
         parsed = urllib.parse.urlsplit(self.base_url)
         if parsed.scheme in {"unix", "http+unix"}:
-            sock_path, base_path = _split_unix_url(self.base_url)
+            sock_path, base_path = split_unix_url(self.base_url)
             transport = httpx.HTTPTransport(uds=sock_path)
             self._client = httpx.Client(
                 base_url=f"http://localhost{base_path}",
