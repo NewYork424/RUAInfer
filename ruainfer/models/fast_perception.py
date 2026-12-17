@@ -42,6 +42,20 @@ from ruainfer.models.perception_common import (
 )
 from ruainfer.models.registry import register_adapter
 
+
+def _negative_prompts(args: dict[str, Any]) -> list[str]:
+    prompts = args.get("negative_prompts", NEGATIVE_PROMPTS)
+    if (
+        not isinstance(prompts, (list, tuple))
+        or not prompts
+        or not all(isinstance(prompt, str) and prompt.strip() for prompt in prompts)
+    ):
+        raise ValueError(
+            "negative_prompts must be a non-empty sequence of non-blank strings"
+        )
+    return list(prompts)
+
+
 __all__ = [
     "DEFAULT_ALLOWED_CATEGORIES",
     "FastPerceptionAdapter",
@@ -95,6 +109,7 @@ class _PyTorchRegionFrontend:
             args.get("allowed_categories", DEFAULT_ALLOWED_CATEGORIES)
         )
         assert vocab is not None
+        negatives = _negative_prompts(args)
         self.device = str(
             args.get("device") or ("cuda:0" if torch.cuda.is_available() else "cpu")
         )
@@ -122,9 +137,7 @@ class _PyTorchRegionFrontend:
             .eval()
             .to(self.device)
         )
-        prompts = [f"a photo of a {label}." for label in self.labels] + list(
-            NEGATIVE_PROMPTS
-        )
+        prompts = [f"a photo of a {label}." for label in self.labels] + negatives
         text = self.processor(
             text=prompts, padding="max_length", truncation=True, return_tensors="pt"
         ).to(self.device)
@@ -281,6 +294,8 @@ class FastPerceptionAdapter(ModelAdapter):
                 "allowed_categories", DEFAULT_ALLOWED_CATEGORIES
             )
         )
+        if "negative_prompts" in self.config.engine_args:
+            base["negative_prompts"] = _negative_prompts(self.config.engine_args)
         base.update(
             {
                 "allowed_categories": vocab,
