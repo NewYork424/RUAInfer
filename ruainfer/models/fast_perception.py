@@ -98,6 +98,7 @@ class _PyTorchRegionFrontend:
         self.device = str(
             args.get("device") or ("cuda:0" if torch.cuda.is_available() else "cpu")
         )
+        self.max_mask_area_ratio, self.mask_nms_iou = _mask_options(args)
         self.image_size = int(args.get("image_size", 640))
         self.proposal_confidence = float(args.get("proposal_confidence", 0.4))
         self.max_proposals = int(args.get("max_proposals", 100))
@@ -170,7 +171,9 @@ class _PyTorchRegionFrontend:
                 if int(valid.sum()) < self.min_mask_pixels:
                     continue
                 kept.append((mask, float(box[4]), valid))
-            proposals.append(kept)
+            proposals.append(
+                _select_masks(kept, self.max_mask_area_ratio, self.mask_nms_iou)
+            )
 
         crops = [
             crop
@@ -287,6 +290,12 @@ class FastPerceptionAdapter(ModelAdapter):
                 "image_size": int(self.config.engine_args.get("image_size", 640)),
             }
         )
+        if (
+            "max_mask_area_ratio" in self.config.engine_args
+            or "mask_nms_iou" in self.config.engine_args
+        ):
+            area, iou = _mask_options(self.config.engine_args)
+            base.update(max_mask_area_ratio=area, mask_nms_iou=iou)
         return base
 
     def perceive(
@@ -459,3 +468,47 @@ class FastPerceptionAdapter(ModelAdapter):
             "mask_shape": [height, width],
             "reason": None,
         }
+
+
+def _mask_options(args: dict[str, Any]) -> tuple[float, float]:
+    area = args.get("max_mask_area_ratio", 1.0)
+    iou = args.get("mask_nms_iou", 1.0)
+    for key, value in (("max_mask_area_ratio", area), ("mask_nms_iou", iou)):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not 0 <= value <= 1
+        ):
+            raise ValueError(f"{key} must be a number between 0 and 1")
+    if area == 0:
+        raise ValueError("max_mask_area_ratio must be positive")
+    return area, iou
+
+
+def _select_masks(
+    proposals: list[tuple[np.ndarray, float, np.ndarray]],
+    area_ratio: float,
+    iou_threshold: float,
+) -> list[tuple[np.ndarray, float, np.ndarray]]:
+    """Filter raw masks before cropping, preserving the associated depth masks."""
+    if area_ratio == iou_threshold == 1:
+        return proposals
+    candidates = []
+    for proposal in proposals:
+        mask = proposal[0]
+        area = int(mask.sum())
+        if area <= area_ratio * mask.size:
+            candidates.append((proposal, area))
+    if iou_threshold == 1:
+        return [p for p, _ in candidates]
+    candidates.sort(key=lambda item: item[0][1], reverse=True)
+    kept = []
+    for proposal, area in candidates:
+        for other, other_area in kept:
+            intersection = int((proposal[0] & other[0]).sum())
+            union = area + other_area - intersection
+            if union and intersection / union > iou_threshold:
+                break
+        else:
+            kept.append((proposal, area))
+    return [p for p, _ in kept]
