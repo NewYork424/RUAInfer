@@ -33,6 +33,7 @@ from ruainfer.models.perception_common import (
     accepted_label,
     decode_bool_mask,
     encode_bool_mask,
+    filter_and_cap_regions,
     image_sector,
     mask_to_box_xyxy,
     rank_regions,
@@ -55,6 +56,16 @@ __all__ = [
     "region_crops",
     "validate_vocabulary",
 ]
+
+
+def _region_options(args: dict[str, Any]) -> tuple[bool, int]:
+    include = args.get("include_unknown", True)
+    limit = args.get("max_regions_per_frame", 0)
+    if not isinstance(include, bool):
+        raise ValueError("include_unknown must be a boolean")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError("max_regions_per_frame must be a non-negative integer")
+    return include, limit
 
 
 class _PyTorchRegionFrontend:
@@ -93,6 +104,7 @@ class _PyTorchRegionFrontend:
         self.min_mask_pixels = int(args.get("min_mask_pixels", 24))
         self.label_policy = str(args.get("label_policy", "negative_only"))
         self.reject_margin = float(args.get("reject_margin", 0.02))
+        self.include_unknown, self.max_regions_per_frame = _region_options(args)
         self.labels = [c for c in vocab if c != "unknown"]
 
         self._torch = torch
@@ -206,7 +218,13 @@ class _PyTorchRegionFrontend:
                         "image_sector": image_sector(mask),
                     }
                 )
-            per_frame.append(recognized)
+            per_frame.append(
+                filter_and_cap_regions(
+                    recognized,
+                    include_unknown=self.include_unknown,
+                    max_regions_per_frame=self.max_regions_per_frame,
+                )
+            )
 
         elapsed = time.perf_counter() - started
         return per_frame, {
@@ -251,6 +269,10 @@ class FastPerceptionAdapter(ModelAdapter):
     def describe(self) -> dict[str, Any]:
         """Return adapter metadata and closed-set vocabulary summary."""
         base = super().describe()
+        args = self.config.engine_args
+        if "include_unknown" in args or "max_regions_per_frame" in args:
+            include, limit = _region_options(args)
+            base.update(include_unknown=include, max_regions_per_frame=limit)
         vocab = list(
             self.config.engine_args.get(
                 "allowed_categories", DEFAULT_ALLOWED_CATEGORIES
